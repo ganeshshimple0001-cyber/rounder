@@ -1,0 +1,15 @@
+# Rounder Language Demo: Arithmetic, Conditionals, Functions & Recursion
+
+# Recursive factorial function
+fn fact(n) = if n < 2 then 1 else n * fact(n - 1)
+
+# Function with multiple arguments and operator precedence
+fn weighted_score(base, bonus, factor) = (base + bonus) * factor
+
+set score = weighted_score(40, 10, 3)
+show score
+
+if score > 100 then show 1 else show 0
+
+show fact(5)
+show fact(6)
