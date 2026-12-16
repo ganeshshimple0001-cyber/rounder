@@ -1,4 +1,6 @@
-use crate::ast::{BinOp, CmpOp, Expr, Stmt};
+use crate::ast::{
+    BinOp, CmpOp, ContractMethodSig, Expr, MatchArm, MatchPattern, Stmt, TypeAnnotation,
+};
 use crate::lexer::{Token, TokenKind};
 
 pub struct Parser {
@@ -25,6 +27,18 @@ impl Parser {
         tok
     }
 
+    fn expect(&mut self, expected: TokenKind, context: &str) -> Result<Token, String> {
+        let tok = self.advance();
+        if tok.kind == expected {
+            Ok(tok)
+        } else {
+            Err(format!(
+                "[line {}, col {}] Expected {:?} {}, found {:?}",
+                tok.line, tok.col, expected, context, tok.kind
+            ))
+        }
+    }
+
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
         let mut stmts = Vec::new();
         while self.peek().kind != TokenKind::Eof {
@@ -33,9 +47,106 @@ impl Parser {
         Ok(stmts)
     }
 
+    fn parse_type_annotation(&mut self) -> Result<TypeAnnotation, String> {
+        let tok = self.advance();
+        let mut ty = match tok.kind {
+            TokenKind::Ident(name) => match name.as_str() {
+                "int" => TypeAnnotation::Int,
+                "str" | "string" => TypeAnnotation::Str,
+                "bool" => TypeAnnotation::Bool,
+                other => TypeAnnotation::Named(other.to_string()),
+            },
+            other => {
+                return Err(format!(
+                    "[line {}, col {}] Expected type name, found {:?}",
+                    tok.line, tok.col, other
+                ));
+            }
+        };
+
+        while self.peek().kind == TokenKind::Question {
+            self.advance();
+            ty = TypeAnnotation::Nullable(Box::new(ty));
+        }
+
+        Ok(ty)
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Contract => {
+                self.advance();
+                let name_tok = self.advance();
+                let name = match name_tok.kind {
+                    TokenKind::Ident(n) => n,
+                    other => {
+                        return Err(format!(
+                            "[line {}, col {}] Expected contract name after 'contract', found {:?}",
+                            name_tok.line, name_tok.col, other
+                        ));
+                    }
+                };
+
+                self.expect(TokenKind::LBrace, "after contract name")?;
+                let mut methods = Vec::new();
+                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                    self.expect(TokenKind::Fn, "inside contract body")?;
+                    let m_name_tok = self.advance();
+                    let m_name = match m_name_tok.kind {
+                        TokenKind::Ident(n) => n,
+                        other => {
+                            return Err(format!(
+                                "[line {}, col {}] Expected method name in contract, found {:?}",
+                                m_name_tok.line, m_name_tok.col, other
+                            ));
+                        }
+                    };
+
+                    self.expect(TokenKind::LParen, "after method name")?;
+                    let mut params = Vec::new();
+                    if self.peek().kind != TokenKind::RParen {
+                        loop {
+                            let p_tok = self.advance();
+                            let p_name = match p_tok.kind {
+                                TokenKind::Ident(p) => p,
+                                other => {
+                                    return Err(format!(
+                                        "[line {}, col {}] Expected parameter name, found {:?}",
+                                        p_tok.line, p_tok.col, other
+                                    ));
+                                }
+                            };
+                            self.expect(TokenKind::Colon, "after parameter name in contract")?;
+                            let p_ty = self.parse_type_annotation()?;
+                            params.push((p_name, p_ty));
+
+                            if self.peek().kind == TokenKind::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(TokenKind::RParen, "after contract method parameters")?;
+
+                    let return_type = if self.peek().kind == TokenKind::Arrow {
+                        self.advance();
+                        Some(self.parse_type_annotation()?)
+                    } else {
+                        None
+                    };
+
+                    methods.push(ContractMethodSig {
+                        name: m_name,
+                        params,
+                        return_type,
+                    });
+                }
+                self.expect(TokenKind::RBrace, "to close contract body")?;
+
+                Ok(Stmt::ContractDef { name, methods })
+            }
             TokenKind::Fn => {
                 self.advance();
                 let name_tok = self.advance();
@@ -49,27 +160,30 @@ impl Parser {
                     }
                 };
 
-                let lparen_tok = self.advance();
-                if lparen_tok.kind != TokenKind::LParen {
-                    return Err(format!(
-                        "[line {}, col {}] Expected '(' after function name '{}', found {:?}",
-                        lparen_tok.line, lparen_tok.col, name, lparen_tok.kind
-                    ));
-                }
+                self.expect(TokenKind::LParen, &format!("after function name '{}'", name))?;
 
                 let mut params = Vec::new();
                 if self.peek().kind != TokenKind::RParen {
                     loop {
                         let p_tok = self.advance();
-                        match p_tok.kind {
-                            TokenKind::Ident(p) => params.push(p),
+                        let p_name = match p_tok.kind {
+                            TokenKind::Ident(p) => p,
                             other => {
                                 return Err(format!(
                                     "[line {}, col {}] Expected parameter name, found {:?}",
                                     p_tok.line, p_tok.col, other
                                 ));
                             }
-                        }
+                        };
+
+                        let p_ty = if self.peek().kind == TokenKind::Colon {
+                            self.advance();
+                            Some(self.parse_type_annotation()?)
+                        } else {
+                            None
+                        };
+
+                        params.push((p_name, p_ty));
 
                         if self.peek().kind == TokenKind::Comma {
                             self.advance();
@@ -79,28 +193,48 @@ impl Parser {
                     }
                 }
 
-                let rparen_tok = self.advance();
-                if rparen_tok.kind != TokenKind::RParen {
-                    return Err(format!(
-                        "[line {}, col {}] Expected ')' after parameters, found {:?}",
-                        rparen_tok.line, rparen_tok.col, rparen_tok.kind
-                    ));
-                }
+                self.expect(TokenKind::RParen, "after parameters")?;
 
-                let eq_tok = self.advance();
-                if eq_tok.kind != TokenKind::Assign {
-                    return Err(format!(
-                        "[line {}, col {}] Expected '=' before function body, found {:?}",
-                        eq_tok.line, eq_tok.col, eq_tok.kind
-                    ));
-                }
+                let return_type = if self.peek().kind == TokenKind::Arrow {
+                    self.advance();
+                    Some(self.parse_type_annotation()?)
+                } else {
+                    None
+                };
+
+                self.expect(TokenKind::Assign, "before function body")?;
 
                 let body = self.parse_expr()?;
                 Ok(Stmt::FnDef {
                     name,
                     params,
+                    return_type,
                     body,
                 })
+            }
+            TokenKind::Const => {
+                self.advance();
+                let name_tok = self.advance();
+                let name = match name_tok.kind {
+                    TokenKind::Ident(n) => n,
+                    other => {
+                        return Err(format!(
+                            "[line {}, col {}] Expected constant name after 'const', found {:?}",
+                            name_tok.line, name_tok.col, other
+                        ));
+                    }
+                };
+
+                let ty = if self.peek().kind == TokenKind::Colon {
+                    self.advance();
+                    Some(self.parse_type_annotation()?)
+                } else {
+                    None
+                };
+
+                self.expect(TokenKind::Assign, &format!("after constant '{}'", name))?;
+                let value = self.parse_expr()?;
+                Ok(Stmt::ConstDef { name, ty, value })
             }
             TokenKind::Set => {
                 self.advance();
@@ -115,16 +249,24 @@ impl Parser {
                     }
                 };
 
-                let assign_tok = self.advance();
-                if assign_tok.kind != TokenKind::Assign {
-                    return Err(format!(
-                        "[line {}, col {}] Expected '=' after variable '{}', found {:?}",
-                        assign_tok.line, assign_tok.col, name, assign_tok.kind
-                    ));
-                }
+                let ty = if self.peek().kind == TokenKind::Colon {
+                    self.advance();
+                    Some(self.parse_type_annotation()?)
+                } else {
+                    None
+                };
+
+                self.expect(TokenKind::Assign, &format!("after variable '{}'", name))?;
 
                 let value = self.parse_expr()?;
-                Ok(Stmt::Set { name, value })
+                Ok(Stmt::Set { name, ty, value })
+            }
+            TokenKind::Guard => {
+                self.advance();
+                let cond = self.parse_expr()?;
+                self.expect(TokenKind::Else, "after 'guard' condition")?;
+                let else_stmt = Box::new(self.parse_stmt()?);
+                Ok(Stmt::Guard { cond, else_stmt })
             }
             TokenKind::Show => {
                 self.advance();
@@ -134,25 +276,9 @@ impl Parser {
             TokenKind::If => {
                 self.advance();
                 let cond = self.parse_expr()?;
-
-                let then_tok = self.advance();
-                if then_tok.kind != TokenKind::Then {
-                    return Err(format!(
-                        "[line {}, col {}] Expected 'then' after 'if' condition, found {:?}",
-                        then_tok.line, then_tok.col, then_tok.kind
-                    ));
-                }
-
+                self.expect(TokenKind::Then, "after 'if' condition")?;
                 let then_branch = Box::new(self.parse_stmt()?);
-
-                let else_tok = self.advance();
-                if else_tok.kind != TokenKind::Else {
-                    return Err(format!(
-                        "[line {}, col {}] Expected 'else' after 'then' branch, found {:?}",
-                        else_tok.line, else_tok.col, else_tok.kind
-                    ));
-                }
-
+                self.expect(TokenKind::Else, "after 'then' branch")?;
                 let else_branch = Box::new(self.parse_stmt()?);
 
                 Ok(Stmt::If {
@@ -169,7 +295,20 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_comparison()
+        self.parse_coalesce()
+    }
+
+    fn parse_coalesce(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_comparison()?;
+        while self.peek().kind == TokenKind::Question2 {
+            self.advance();
+            let right = self.parse_comparison()?;
+            left = Expr::Coalesce {
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
@@ -238,10 +377,71 @@ impl Parser {
         Ok(left)
     }
 
+    fn parse_match_pattern(&mut self) -> Result<MatchPattern, String> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Underscore => {
+                self.advance();
+                Ok(MatchPattern::Wildcard)
+            }
+            TokenKind::Str(s) => {
+                self.advance();
+                Ok(MatchPattern::StrLit(s))
+            }
+            TokenKind::Number(start_val) => {
+                self.advance();
+                if self.peek().kind == TokenKind::DotDot {
+                    self.advance();
+                    let end_tok = self.advance();
+                    match end_tok.kind {
+                        TokenKind::Number(end_val) => Ok(MatchPattern::RangeInclusive {
+                            start: start_val,
+                            end: end_val,
+                        }),
+                        other => Err(format!(
+                            "[line {}, col {}] Expected ending integer after '..', found {:?}",
+                            end_tok.line, end_tok.col, other
+                        )),
+                    }
+                } else {
+                    Ok(MatchPattern::IntLit(start_val))
+                }
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                Ok(MatchPattern::Ident(name))
+            }
+            other => Err(format!(
+                "[line {}, col {}] Invalid match pattern: {:?}",
+                tok.line, tok.col, other
+            )),
+        }
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let tok = self.advance();
         match tok.kind {
             TokenKind::Number(n) => Ok(Expr::Number(n)),
+            TokenKind::Str(s) => Ok(Expr::Str(s)),
+            TokenKind::Null => Ok(Expr::Null),
+            TokenKind::Match => {
+                let target = Box::new(self.parse_expr()?);
+                self.expect(TokenKind::LBrace, "after 'match' target expression")?;
+                let mut arms = Vec::new();
+                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                    let pattern = self.parse_match_pattern()?;
+                    self.expect(TokenKind::FatArrow, "after match pattern")?;
+                    let expr = self.parse_expr()?;
+                    arms.push(MatchArm { pattern, expr });
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBrace, "to close 'match' expression")?;
+                Ok(Expr::Match { target, arms })
+            }
             TokenKind::Ident(name) => {
                 if self.peek().kind == TokenKind::LParen {
                     self.advance();
@@ -270,21 +470,9 @@ impl Parser {
             }
             TokenKind::If => {
                 let cond = Box::new(self.parse_expr()?);
-                let then_tok = self.advance();
-                if then_tok.kind != TokenKind::Then {
-                    return Err(format!(
-                        "[line {}, col {}] Expected 'then' after 'if' condition, found {:?}",
-                        then_tok.line, then_tok.col, then_tok.kind
-                    ));
-                }
+                self.expect(TokenKind::Then, "after 'if' condition")?;
                 let then_expr = Box::new(self.parse_expr()?);
-                let else_tok = self.advance();
-                if else_tok.kind != TokenKind::Else {
-                    return Err(format!(
-                        "[line {}, col {}] Expected 'else' after 'then' expression, found {:?}",
-                        else_tok.line, else_tok.col, else_tok.kind
-                    ));
-                }
+                self.expect(TokenKind::Else, "after 'then' expression")?;
                 let else_expr = Box::new(self.parse_expr()?);
                 Ok(Expr::If {
                     cond,
@@ -304,7 +492,7 @@ impl Parser {
                 Ok(expr)
             }
             other => Err(format!(
-                "[line {}, col {}] Expected number, identifier, or '(', found {:?}",
+                "[line {}, col {}] Expected expression, found {:?}",
                 tok.line, tok.col, other
             )),
         }
