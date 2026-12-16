@@ -2,6 +2,7 @@ mod ast;
 mod compiler;
 mod lexer;
 mod parser;
+mod typecheck;
 mod vm;
 
 use std::env;
@@ -13,12 +14,15 @@ use ast::{BinOp, Expr};
 use compiler::Compiler;
 use lexer::tokenize;
 use parser::Parser;
+use typecheck::TypeChecker;
 use vm::VM;
 
 pub fn execute_source(source: &str) -> Result<Vec<i64>, String> {
     let tokens = tokenize(source)?;
     let mut parser = Parser::new(tokens);
     let ast = parser.parse_program()?;
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast)?;
     let mut compiler = Compiler::new();
     let compiled = compiler.compile_program(&ast)?;
     let mut vm = VM::new();
@@ -32,19 +36,24 @@ fn run_cli() -> Result<(), String> {
     match args.as_slice() {
         [] => {
             let sample = "\
-# Rounder recursive & bytecode demo
-fn fact(n) = if n < 2 then 1 else n * fact(n - 1)
-set total = (42 + 100 - 7) * 2 / 1
-if total > 200 then show total else show 0
-show fact(5)
+# RounderGuard policy & bytecode demo
+const RISK_LIMIT = 80
+set score = 45
+guard score < RISK_LIMIT else show 999
+set action_code = match score {
+    0..40 => 1,
+    41..80 => 2,
+    _ => 3
+}
+show action_code
 ";
             execute_source(sample)?;
             Ok(())
         }
         [flag] if flag == "--help" || flag == "-h" => {
-            println!("Rounder Compiler & Stack VM (v0.1.0)");
+            println!("Rounder / RounderGuard Compiler & Stack VM (v0.2.0)");
             println!("Usage:");
-            println!("  rounder <file.rnd>   Run a Rounder source file");
+            println!("  rounder <file.rnd>   Run a Rounder / RounderGuard source file");
             println!("  rounder              Run built-in demo program");
             Ok(())
         }
@@ -127,5 +136,29 @@ mod tests {
     fn test_line_col_error_reporting() {
         let err = execute_source("set a = 1\nshow @").unwrap_err();
         assert!(err.contains("[line 2, col 6]"));
+    }
+
+    #[test]
+    fn test_rounderguard_const_guard_match_coalesce() {
+        let code = "\
+const LIMIT = 100
+set raw: int? = null
+set fallback = raw ?? 25
+guard fallback < LIMIT else show 0
+set tier = match fallback {
+    0..30 => 10,
+    31..100 => 20,
+    _ => 30
+}
+show tier
+";
+        let out = execute_source(code).unwrap();
+        assert_eq!(out, vec![10]);
+    }
+
+    #[test]
+    fn test_typechecker_rejects_nullable_arithmetic() {
+        let err = execute_source("set x: int? = null\nshow x + 5").unwrap_err();
+        assert!(err.contains("nullable"));
     }
 }

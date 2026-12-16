@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
+    // Existing tokens
     Number(i64),
     Ident(String),
     Set,
@@ -20,6 +21,24 @@ pub enum TokenKind {
     LParen,
     RParen,
     Comma,
+
+    // RounderGuard (v0.2.0) tokens
+    Str(String),
+    Const,
+    Guard,
+    Match,
+    Contract,
+    Null,
+    Question,
+    Question2,
+    DotDot,
+    FatArrow,
+    Arrow,
+    Colon,
+    Underscore,
+    LBrace,
+    RBrace,
+
     Eof,
 }
 
@@ -64,6 +83,63 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, String> {
         let start_line = line;
         let start_col = col;
 
+        if ch == '"' {
+            i += 1;
+            col += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '"' {
+                    i += 1;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if c == '\\' && i + 1 < chars.len() {
+                    let next_c = chars[i + 1];
+                    match next_c {
+                        'n' => s.push('\n'),
+                        'r' => s.push('\r'),
+                        't' => s.push('\t'),
+                        '\\' => s.push('\\'),
+                        '"' => s.push('"'),
+                        other => {
+                            return Err(format!(
+                                "[line {}, col {}] Unknown escape sequence '\\{}'",
+                                line, col, other
+                            ));
+                        }
+                    }
+                    i += 2;
+                    col += 2;
+                    continue;
+                }
+                if c == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                s.push(c);
+                i += 1;
+            }
+
+            if !closed {
+                return Err(format!(
+                    "[line {}, col {}] Unterminated string literal",
+                    start_line, start_col
+                ));
+            }
+
+            tokens.push(Token {
+                kind: TokenKind::Str(s),
+                line: start_line,
+                col: start_col,
+            });
+            continue;
+        }
+
         if ch.is_ascii_digit() {
             let mut num_str = String::new();
             while i < chars.len() && chars[i].is_ascii_digit() {
@@ -99,6 +175,12 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, String> {
                 "then" => TokenKind::Then,
                 "else" => TokenKind::Else,
                 "fn" => TokenKind::Fn,
+                "const" => TokenKind::Const,
+                "guard" => TokenKind::Guard,
+                "match" => TokenKind::Match,
+                "contract" => TokenKind::Contract,
+                "null" => TokenKind::Null,
+                "_" => TokenKind::Underscore,
                 _ => TokenKind::Ident(ident_str),
             };
             tokens.push(Token {
@@ -109,26 +191,28 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        if ch == '=' && i + 1 < chars.len() && chars[i + 1] == '=' {
-            tokens.push(Token {
-                kind: TokenKind::EqEq,
-                line: start_line,
-                col: start_col,
-            });
-            i += 2;
-            col += 2;
-            continue;
-        }
+        if i + 1 < chars.len() {
+            let next = chars[i + 1];
+            let two_char_kind = match (ch, next) {
+                ('=', '=') => Some(TokenKind::EqEq),
+                ('!', '=') => Some(TokenKind::BangEq),
+                ('?', '?') => Some(TokenKind::Question2),
+                ('.', '.') => Some(TokenKind::DotDot),
+                ('=', '>') => Some(TokenKind::FatArrow),
+                ('-', '>') => Some(TokenKind::Arrow),
+                _ => None,
+            };
 
-        if ch == '!' && i + 1 < chars.len() && chars[i + 1] == '=' {
-            tokens.push(Token {
-                kind: TokenKind::BangEq,
-                line: start_line,
-                col: start_col,
-            });
-            i += 2;
-            col += 2;
-            continue;
+            if let Some(kind) = two_char_kind {
+                tokens.push(Token {
+                    kind,
+                    line: start_line,
+                    col: start_col,
+                });
+                i += 2;
+                col += 2;
+                continue;
+            }
         }
 
         let kind = match ch {
@@ -139,9 +223,13 @@ pub fn tokenize(code: &str) -> Result<Vec<Token>, String> {
             '=' => TokenKind::Assign,
             '<' => TokenKind::Lt,
             '>' => TokenKind::Gt,
+            '?' => TokenKind::Question,
+            ':' => TokenKind::Colon,
+            ',' => TokenKind::Comma,
             '(' => TokenKind::LParen,
             ')' => TokenKind::RParen,
-            ',' => TokenKind::Comma,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
             _ => {
                 return Err(format!(
                     "[line {}, col {}] Unexpected character: '{}'",

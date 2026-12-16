@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, CmpOp, Expr, Stmt};
+use crate::ast::{BinOp, CmpOp, Expr, MatchPattern, Stmt};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpCode {
     PushConst(i64),
+    PushStr(String),
+    PushNull,
     LoadVar(String),
     StoreVar(String),
     Add,
@@ -16,6 +18,10 @@ pub enum OpCode {
     Lt,
     Gt,
     JumpIfFalse(usize),
+    JumpIfTrue(usize),
+    JumpIfNotNull(usize),
+    Pop,
+    Dup,
     Jump(usize),
     Call { name: String, arg_count: usize },
     Return,
@@ -37,6 +43,7 @@ pub struct CompiledProgram {
 pub struct Compiler {
     code: Vec<OpCode>,
     functions: HashMap<String, FnChunk>,
+    consts: HashMap<String, Expr>,
 }
 
 impl Compiler {
@@ -44,6 +51,7 @@ impl Compiler {
         Self {
             code: Vec::new(),
             functions: HashMap::new(),
+            consts: HashMap::new(),
         }
     }
 
@@ -52,13 +60,46 @@ impl Compiler {
         self.code.len() - 1
     }
 
+    fn patch_jump(&mut self, idx: usize, target: usize) {
+        match &mut self.code[idx] {
+            OpCode::JumpIfFalse(t)
+            | OpCode::JumpIfTrue(t)
+            | OpCode::JumpIfNotNull(t)
+            | OpCode::Jump(t) => *t = target,
+            _ => {}
+        }
+    }
+
     pub fn fold_expr(expr: &Expr) -> Expr {
         match expr {
             Expr::Number(n) => Expr::Number(*n),
+            Expr::Str(s) => Expr::Str(s.clone()),
+            Expr::Null => Expr::Null,
             Expr::Var(name) => Expr::Var(name.clone()),
             Expr::Call { name, args } => Expr::Call {
                 name: name.clone(),
                 args: args.iter().map(Self::fold_expr).collect(),
+            },
+            Expr::Coalesce { left, right } => {
+                let l = Self::fold_expr(left);
+                let r = Self::fold_expr(right);
+                match l {
+                    Expr::Null => r,
+                    other => Expr::Coalesce {
+                        left: Box::new(other),
+                        right: Box::new(r),
+                    },
+                }
+            }
+            Expr::Match { target, arms } => Expr::Match {
+                target: Box::new(Self::fold_expr(target)),
+                arms: arms
+                    .iter()
+                    .map(|arm| crate::ast::MatchArm {
+                        pattern: arm.pattern.clone(),
+                        expr: Self::fold_expr(&arm.expr),
+                    })
+                    .collect(),
             },
             Expr::If {
                 cond,
@@ -108,11 +149,68 @@ impl Compiler {
         }
     }
 
+    fn resolve_consts(&self, expr: &Expr) -> Expr {
+        match expr {
+            Expr::Var(name) => {
+                if let Some(const_expr) = self.consts.get(name) {
+                    Self::fold_expr(const_expr)
+                } else {
+                    Expr::Var(name.clone())
+                }
+            }
+            Expr::Call { name, args } => Expr::Call {
+                name: name.clone(),
+                args: args.iter().map(|a| self.resolve_consts(a)).collect(),
+            },
+            Expr::Coalesce { left, right } => Expr::Coalesce {
+                left: Box::new(self.resolve_consts(left)),
+                right: Box::new(self.resolve_consts(right)),
+            },
+            Expr::Match { target, arms } => Expr::Match {
+                target: Box::new(self.resolve_consts(target)),
+                arms: arms
+                    .iter()
+                    .map(|arm| crate::ast::MatchArm {
+                        pattern: arm.pattern.clone(),
+                        expr: self.resolve_consts(&arm.expr),
+                    })
+                    .collect(),
+            },
+            Expr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => Expr::If {
+                cond: Box::new(self.resolve_consts(cond)),
+                then_expr: Box::new(self.resolve_consts(then_expr)),
+                else_expr: Box::new(self.resolve_consts(else_expr)),
+            },
+            Expr::Binary { left, op, right } => Expr::Binary {
+                left: Box::new(self.resolve_consts(left)),
+                op: op.clone(),
+                right: Box::new(self.resolve_consts(right)),
+            },
+            Expr::Compare { left, op, right } => Expr::Compare {
+                left: Box::new(self.resolve_consts(left)),
+                op: op.clone(),
+                right: Box::new(self.resolve_consts(right)),
+            },
+            other => other.clone(),
+        }
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<(), String> {
-        let folded = Self::fold_expr(expr);
+        let substituted = self.resolve_consts(expr);
+        let folded = Self::fold_expr(&substituted);
         match folded {
             Expr::Number(n) => {
                 self.emit(OpCode::PushConst(n));
+            }
+            Expr::Str(s) => {
+                self.emit(OpCode::PushStr(s));
+            }
+            Expr::Null => {
+                self.emit(OpCode::PushNull);
             }
             Expr::Var(name) => {
                 self.emit(OpCode::LoadVar(name));
@@ -123,6 +221,79 @@ impl Compiler {
                     self.compile_expr(&arg)?;
                 }
                 self.emit(OpCode::Call { name, arg_count });
+            }
+            Expr::Coalesce { left, right } => {
+                self.compile_expr(&left)?;
+                let jump_not_null = self.emit(OpCode::JumpIfNotNull(0));
+                self.emit(OpCode::Pop);
+                self.compile_expr(&right)?;
+                let end_idx = self.code.len();
+                self.patch_jump(jump_not_null, end_idx);
+            }
+            Expr::Match { target, arms } => {
+                self.compile_expr(&target)?;
+                let mut end_jumps = Vec::new();
+
+                for arm in arms {
+                    match arm.pattern {
+                        MatchPattern::Wildcard | MatchPattern::Ident(_) => {
+                            self.emit(OpCode::Pop);
+                            self.compile_expr(&arm.expr)?;
+                            end_jumps.push(self.emit(OpCode::Jump(0)));
+                        }
+                        MatchPattern::IntLit(val) => {
+                            self.emit(OpCode::Dup);
+                            self.emit(OpCode::PushConst(val));
+                            self.emit(OpCode::Eq);
+                            let skip_arm = self.emit(OpCode::JumpIfFalse(0));
+                            self.emit(OpCode::Pop);
+                            self.compile_expr(&arm.expr)?;
+                            end_jumps.push(self.emit(OpCode::Jump(0)));
+                            let next_arm = self.code.len();
+                            self.patch_jump(skip_arm, next_arm);
+                        }
+                        MatchPattern::StrLit(s) => {
+                            self.emit(OpCode::Dup);
+                            self.emit(OpCode::PushStr(s));
+                            self.emit(OpCode::Eq);
+                            let skip_arm = self.emit(OpCode::JumpIfFalse(0));
+                            self.emit(OpCode::Pop);
+                            self.compile_expr(&arm.expr)?;
+                            end_jumps.push(self.emit(OpCode::Jump(0)));
+                            let next_arm = self.code.len();
+                            self.patch_jump(skip_arm, next_arm);
+                        }
+                        MatchPattern::RangeInclusive { start, end } => {
+                            // Check target >= start (i.e., !(target < start)) and target <= end (i.e., !(target > end))
+                            self.emit(OpCode::Dup);
+                            self.emit(OpCode::PushConst(start));
+                            self.emit(OpCode::Lt);
+                            let too_low = self.emit(OpCode::JumpIfTrue(0));
+
+                            self.emit(OpCode::Dup);
+                            self.emit(OpCode::PushConst(end));
+                            self.emit(OpCode::Gt);
+                            let too_high = self.emit(OpCode::JumpIfTrue(0));
+
+                            self.emit(OpCode::Pop);
+                            self.compile_expr(&arm.expr)?;
+                            end_jumps.push(self.emit(OpCode::Jump(0)));
+
+                            let next_arm = self.code.len();
+                            self.patch_jump(too_low, next_arm);
+                            self.patch_jump(too_high, next_arm);
+                        }
+                    }
+                }
+
+                // Fallback pop if no arm matched
+                self.emit(OpCode::Pop);
+                self.emit(OpCode::PushNull);
+
+                let after_match = self.code.len();
+                for j in end_jumps {
+                    self.patch_jump(j, after_match);
+                }
             }
             Expr::If {
                 cond,
@@ -136,12 +307,12 @@ impl Compiler {
                 let jump_over_else_idx = self.emit(OpCode::Jump(0));
 
                 let else_start = self.code.len();
-                self.code[jump_if_false_idx] = OpCode::JumpIfFalse(else_start);
+                self.patch_jump(jump_if_false_idx, else_start);
 
                 self.compile_expr(&else_expr)?;
 
                 let after_if = self.code.len();
-                self.code[jump_over_else_idx] = OpCode::Jump(after_if);
+                self.patch_jump(jump_over_else_idx, after_if);
             }
             Expr::Binary { left, op, right } => {
                 self.compile_expr(&left)?;
@@ -185,19 +356,42 @@ impl Compiler {
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
-            Stmt::FnDef { name, params, body } => {
+            Stmt::ContractDef { .. } => {
+                // Contracts are compile-time / type-level policy specifications
+            }
+            Stmt::ConstDef { name, ty: _, value } => {
+                let folded = Self::fold_expr(&self.resolve_consts(value));
+                self.consts.insert(name.clone(), folded.clone());
+                self.compile_expr(&folded)?;
+                self.emit(OpCode::StoreVar(name.clone()));
+            }
+            Stmt::Guard { cond, else_stmt } => {
+                self.compile_expr(cond)?;
+                let passed_jump = self.emit(OpCode::JumpIfTrue(0));
+                self.compile_stmt(else_stmt)?;
+                let after_guard = self.code.len();
+                self.patch_jump(passed_jump, after_guard);
+            }
+            Stmt::FnDef {
+                name,
+                params,
+                return_type: _,
+                body,
+            } => {
                 let mut fn_compiler = Compiler::new();
+                fn_compiler.consts = self.consts.clone();
                 fn_compiler.compile_expr(body)?;
                 fn_compiler.emit(OpCode::Return);
+                let param_names: Vec<String> = params.iter().map(|(p, _)| p.clone()).collect();
                 self.functions.insert(
                     name.clone(),
                     FnChunk {
-                        params: params.clone(),
+                        params: param_names,
                         code: fn_compiler.code,
                     },
                 );
             }
-            Stmt::Set { name, value } => {
+            Stmt::Set { name, ty: _, value } => {
                 self.compile_expr(value)?;
                 self.emit(OpCode::StoreVar(name.clone()));
             }
@@ -217,12 +411,12 @@ impl Compiler {
                 let jump_over_else_idx = self.emit(OpCode::Jump(0));
 
                 let else_start = self.code.len();
-                self.code[jump_if_false_idx] = OpCode::JumpIfFalse(else_start);
+                self.patch_jump(jump_if_false_idx, else_start);
 
                 self.compile_stmt(else_branch)?;
 
                 let after_if = self.code.len();
-                self.code[jump_over_else_idx] = OpCode::Jump(after_if);
+                self.patch_jump(jump_over_else_idx, after_if);
             }
         }
         Ok(())
