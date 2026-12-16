@@ -1,65 +1,39 @@
-# Rounder
+# Rounder (RounderGuard v0.2.0)
 
-**Rounder** is a zero-dependency compiler and stack-based virtual machine written in Rust. It compiles clean, expression-oriented scripts (`.rnd`) into bytecode and executes them with call frames, recursion support, compile-time constant folding, and `[line, col]` error reporting.
+**Rounder** is a zero-dependency compiler and stack-based virtual machine written in Rust, enhanced in **v0.2.0** with **RounderGuard** safety and policy-enforcement constructs.
 
 ## Architecture
 
-Rounder is organized into modular stages inside `src/`:
+`Source (.rnd)` -> `Lexer` -> `Parser (AST)` -> `Static Typechecker` -> `Bytecode Compiler` -> `Stack VM`
 
-- `src/lexer.rs` — Tokenizes source code, handles `#` comments, and tracks `[line, col]` error spans.
-- `src/ast.rs` — Defines expressions (`Expr`), statements (`Stmt`), arithmetic operators (`BinOp`), and comparisons (`CmpOp`).
-- `src/parser.rs` — Recursive descent parser with operator precedence, parentheses, conditionals (`if ... then ... else ...`), and functions (`fn`).
-- `src/compiler.rs` — Performs compile-time constant folding, patches jump targets, and emits bytecode (`OpCode`) for `main` and functions.
-- `src/vm.rs` — Stack-based virtual machine managing `CallFrame`s, local/global scopes, and recursion.
-- `src/main.rs` — CLI entry point for running `.rnd` files or built-in demos, plus unit tests.
+## What's New in v0.2.0 (RounderGuard)
 
-## Language Features
+- **Immutable Constants (`const`):** Define compile-time/immutable configuration values.
+- **Guard Clauses (`guard ... else ...`):** Enforce preconditions and fail-fast policy checks cleanly.
+- **Pattern Matching (`match` with Ranges):** Match exact values, inclusive ranges (`0..30`, `31..70`), and wildcard defaults (`_`).
+- **Null-Safety & Coalescing (`int?`, `null`, `??`):** Nullable type annotations with static typechecker enforcement that prevents unsafe operations on nullable values without unwrapping.
+- **Line & Column Diagnostics:** Precise `[line, col]` error reporting across lexing and parsing.
 
-- **Variables & Output:** `set x = 10` and `show expr`
-- **Arithmetic & Precedence:** `+`, `-`, `*`, `/`, and grouping with `(...)`
-- **Comparisons:** `==`, `!=`, `<`, `>`
-- **Conditionals:** `if cond then expr else expr` (and `if cond then stmt else stmt`)
-- **Functions & Recursion:** `fn fact(n) = if n < 2 then 1 else n * fact(n - 1)`
-- **Compile-Time Optimization:** Constant folding for constant arithmetic and comparison expressions
-- **Diagnostics:** Accurate line and column error reporting (`[line, col]`)
+## Quick Start
 
-## Build & Run
-
-Run the unit test suite:
-
-```powershell
+### Run Tests
+```bash
 cargo test
 '''
-Build an optimized release binary:
-
-```powershell
 cargo build --release
-```
-
-Run a Rounder script file:
-
-```powershell
-cargo run -- examples\demo.rnd
-```
-
-Or run the compiled release binary directly:
-
-```powershell
-.\target\release\rounder.exe examples\demo.rnd
-```
-
-## Example Program
-
-```text
-fn fact(n) = if n < 2 then 1 else n * fact(n - 1)
-set total = (42 + 100 - 7) * 2 / 1
-show total
-show fact(5)
-```
-
-## Installing & Using Rounder
-
-Other users and reviewers can run **Rounder** in two ways:
-
-- **Build from source:** Clone the repository, run `cargo test`, and build with `cargo build --release`.
-- **Use release binary:** Download `rounder.exe` from GitHub Releases and run `.\rounder.exe examples\demo.rnd` directly.
+cargo run -- examples/fraud_guard.rnd
+const MAX_RISK_SCORE = 80
+set txn_amount: int? = null
+set amount = txn_amount ?? 25000
+set user_risk: int? = 65
+set score = user_risk ?? 50
+guard score < MAX_RISK_SCORE else show 999
+set decision = match score {
+    0..30 => 1,
+    31..70 => 2,
+    _ => 3
+}
+show amount
+show decision
+25000
+2
