@@ -28,8 +28,8 @@ Rounder is organized into modular stages inside `src/`:
 Run the unit test suite:
 
 ```powershell
-cargo test```
-
+cargo test
+'''
 Build an optimized release binary:
 
 ```powershell
